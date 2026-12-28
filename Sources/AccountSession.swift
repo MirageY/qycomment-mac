@@ -24,6 +24,9 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     var failCount: Int = 0
     var todayCount: Int = 0
 
+    var avatarImage: NSImage?
+    private var fetchedAvatarUrl: String = ""
+
     private(set) var webView: WKWebView?
     private var websiteDataStore: WKWebsiteDataStore?
     private var pendingPosts: [String: (PostResult) -> Void] = [:]
@@ -167,7 +170,7 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             self?.checkCookiesAndProfile()
         }
         pumpTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            self?.webView?.evaluateJavaScript("if(window.__qyPump)window.__qyPump();", completionHandler: nil)
+            self?.webView?.evaluateJavaScript("if(window.__qyPump)window.__qyPump(); true;", completionHandler: nil)
         }
     }
 
@@ -193,6 +196,8 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             if foundKey {
                 AppStorage.shared.saveCookies(qqCookies, for: self.id)
             }
+            let cookieMap = Dictionary(qqCookies.map { ($0.name, $0.value) }, uniquingKeysWith: { _, b in b })
+            let cookieHeader = qqCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
             DispatchQueue.main.async {
                 let changed = (self.loggedIn != foundKey)
                 self.loggedIn = foundKey
@@ -200,9 +205,11 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                     if self.statusText == "未登录" || self.statusText == "正在加载…" || self.statusText == "未打开" {
                         self.statusText = "已登录"
                     }
-                    if !self.customName && Date().timeIntervalSince(self.lastProfileCheck) > 20 {
+                    let needsNick = (!self.customName && Self.isPlaceholderName(self.name))
+                    let interval: TimeInterval = needsNick ? 5.0 : 30.0
+                    if (changed || Date().timeIntervalSince(self.lastProfileCheck) > interval) {
                         self.lastProfileCheck = Date()
-                        self.fetchNicknameFromPage()
+                        self.fetchProfile(cookieMap: cookieMap, cookieHeader: cookieHeader)
                     }
                 } else {
                     if self.statusText == "正在加载…" || self.statusText == "已登录" {
@@ -216,38 +223,174 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         }
     }
 
-    private func fetchNicknameFromPage() {
+    private static func isPlaceholderName(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return true }
+        return t.hasPrefix("账号")
+    }
+
+    private static func cleanNick(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || t.count > 40 { return "" }
+        let bad = ["登录", "登陆", "马上登录", "立即登录", "QQ音乐", "开通", "绿钻", "个人主页", "退出", "切换账号"]
+        for b in bad {
+            if t == b || t.hasPrefix(b) { return "" }
+        }
+        return t
+    }
+
+    private static func calcGtk(_ key: String) -> Int64 {
+        var hash: Int32 = 5381
+        for u in key.utf16 {
+            hash = hash &+ (hash &<< 5) &+ Int32(u)
+        }
+        return Int64(hash & 0x7fffffff)
+    }
+
+    private func fetchProfile(cookieMap: [String: String], cookieHeader: String) {
         let js = """
         (function(){
           try {
-            var img = document.querySelector('.top_login__cover, .top_login__link img, .mod_header img[src*="qlogo"], img[src*="thirdqq"], img[src*="wx.qlogo"]');
-            var nick = '';
-            var el = document.querySelector('.top_login__link, .popup_user__name, .user_name');
-            if (el) nick = (el.getAttribute('title') || el.innerText || '').trim();
-            if (nick === '登录' || nick === '马上登录') nick = '';
-            return JSON.stringify({ nick: nick, avatar: img ? (img.src || '') : '' });
+            function bad(s){
+              s = String(s || '').trim();
+              if (!s || s.length > 40) return true;
+              return /^(登录|登陆|马上登录|立即登录|开通|QQ音乐|绿钻|退出)/.test(s);
+            }
+            var nick = '', avatar = '';
+            var box = document.querySelector('.mod_top_login');
+            if (box) {
+              var imgs = box.querySelectorAll('img');
+              for (var i = 0; i < imgs.length; i++) {
+                var src = imgs[i].getAttribute('src') || imgs[i].src || '';
+                if (!avatar && src && !/default|placeholder|login/i.test(src)) avatar = src;
+                var alt = (imgs[i].getAttribute('alt') || imgs[i].getAttribute('title') || '').trim();
+                if (!nick && !bad(alt)) nick = alt;
+              }
+              if (!nick) {
+                var cand = box.querySelector('.popup_user__name,.top_login__name,.user_name,[class*="nick"],[class*="name"]');
+                if (cand) { var ct = (cand.innerText || '').trim(); if (!bad(ct)) nick = ct; }
+              }
+              if (!nick) {
+                var lk = box.querySelector('.top_login__link');
+                if (lk) {
+                  var lt = (lk.getAttribute('title') || lk.innerText || '').trim();
+                  if (!bad(lt)) nick = lt;
+                }
+              }
+            }
+            if (!nick) {
+              var p = document.querySelector('.popup_user__name,.profile__tit_txt,.user_info__name');
+              if (p) { var pt = (p.innerText || '').trim(); if (!bad(pt)) nick = pt; }
+            }
+            if (!avatar) {
+              var pa = document.querySelector('.popup_user__cover img,.top_login__cover img,.profile__cover img');
+              if (pa) avatar = pa.getAttribute('src') || pa.src || '';
+            }
+            try {
+              if (window.__INITIAL_DATA__) {
+                var u = window.__INITIAL_DATA__.userInfo || window.__INITIAL_DATA__.user;
+                if (u) {
+                  if (!nick && u.nick && !bad(u.nick)) nick = String(u.nick);
+                  if (!avatar && (u.headpic || u.logo || u.avatar)) avatar = String(u.headpic || u.logo || u.avatar);
+                }
+              }
+            } catch(e) {}
+            return JSON.stringify({ nick: nick, avatar: avatar });
           } catch(e) { return '{}'; }
-        })()
+        })();
         """
         webView?.evaluateJavaScript(js) { [weak self] val, _ in
-            guard let self = self, let s = val as? String,
-                  let data = s.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-            let nick = (obj["nick"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let av = (obj["avatar"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            var updated = false
-            if !self.customName && !nick.isEmpty && nick != self.name {
-                self.name = nick
-                updated = true
+            guard let self = self else { return }
+            var nick = ""
+            var avatar = ""
+            if let s = val as? String,
+               let data = s.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                nick = Self.cleanNick(obj["nick"] as? String ?? "")
+                avatar = (obj["avatar"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            if !av.isEmpty && av != self.avatarUrl {
-                self.avatarUrl = av
-                updated = true
+            if nick.isEmpty, let wxn = cookieMap["wxnick"], !wxn.isEmpty {
+                nick = Self.cleanNick(wxn.removingPercentEncoding ?? wxn)
             }
-            if updated {
-                DispatchQueue.main.async { self.onStateChanged?() }
+            if !nick.isEmpty || !avatar.isEmpty {
+                self.applyProfile(nick: nick, avatar: avatar)
+            }
+            if nick.isEmpty || avatar.isEmpty {
+                self.fetchProfileFromApi(cookieMap: cookieMap, cookieHeader: cookieHeader)
             }
         }
+    }
+
+    private func fetchProfileFromApi(cookieMap: [String: String], cookieHeader: String) {
+        let key = (cookieMap["qm_keyst"]?.isEmpty == false) ? cookieMap["qm_keyst"]! : (cookieMap["qqmusic_key"] ?? "")
+        guard !key.isEmpty else { return }
+        let gtk = Self.calcGtk(key)
+        let urlStr = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&ct=20&userid=0&reqfrom=1&reqtype=0&format=json&inCharset=utf8&outCharset=utf-8&g_tk=\(gtk)"
+        guard let url = URL(string: urlStr) else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue(AppConstants.desktopUA, forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let self = self, let data = data,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let d = root["data"] as? [String: Any] else { return }
+            var foundNick = ""
+            var foundAvatar = ""
+            if let cr = d["creator"] as? [String: Any] {
+                foundNick = Self.cleanNick(cr["nick"] as? String ?? "")
+                foundAvatar = (cr["headpic"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if foundNick.isEmpty { foundNick = Self.cleanNick(d["nick"] as? String ?? "") }
+            if foundNick.isEmpty { foundNick = Self.cleanNick(d["nickname"] as? String ?? "") }
+            if foundAvatar.isEmpty { foundAvatar = (d["headpic"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+            if !foundNick.isEmpty || !foundAvatar.isEmpty {
+                DispatchQueue.main.async {
+                    self.applyProfile(nick: foundNick, avatar: foundAvatar)
+                }
+            }
+        }.resume()
+    }
+
+    private func applyProfile(nick: String, avatar: String) {
+        var updated = false
+        if !nick.isEmpty && (!customName || Self.isPlaceholderName(name)) && name != nick {
+            name = nick
+            updated = true
+        }
+        var normAv = avatar
+        if normAv.hasPrefix("//") { normAv = "https:" + normAv }
+        if normAv.hasPrefix("http://") { normAv = "https://" + normAv.dropFirst(7) }
+        if !normAv.isEmpty && normAv != avatarUrl {
+            avatarUrl = normAv
+            updated = true
+        }
+        if !avatarUrl.isEmpty && avatarUrl != fetchedAvatarUrl {
+            fetchedAvatarUrl = avatarUrl
+            loadAvatarImage(from: avatarUrl)
+        }
+        if updated {
+            onStateChanged?()
+        }
+    }
+
+    func loadAvatarIfNeeded() {
+        guard !avatarUrl.isEmpty, avatarImage == nil, avatarUrl != fetchedAvatarUrl else { return }
+        fetchedAvatarUrl = avatarUrl
+        loadAvatarImage(from: avatarUrl)
+    }
+
+    private func loadAvatarImage(from urlStr: String) {
+        guard let url = URL(string: urlStr) else { return }
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let self = self, let data = data, let img = NSImage(data: data) else { return }
+            DispatchQueue.main.async {
+                self.avatarImage = img
+                self.onStateChanged?()
+            }
+        }.resume()
     }
 
     func ensureAutomationInjected(completion: @escaping (Bool) -> Void) {
@@ -265,7 +408,7 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                 return
             }
             let bridge = "window.__qyHost = { post: function(s) { try { window.webkit.messageHandlers.qyHost.postMessage(s); } catch(e) {} } };\n"
-            wv.evaluateJavaScript(bridge + AppConstants.automationJs) { _, err in
+            wv.evaluateJavaScript(bridge + AppConstants.automationJs + "\ntrue;") { _, err in
                 completion(err == nil)
             }
         }
@@ -297,10 +440,13 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                 let textJson = Self.jsonLiteral(text)
                 let reqIdJson = Self.jsonLiteral(reqId)
                 let optsJson = "{\"typeMin\":\(max(5, typeMin)),\"typeMax\":\(max(10, typeMax)),\"atYuanbao\":\(atYuanbao ? "true" : "false")}"
-                let js = "window.__qys && window.__qys.post(\(textJson), \(optsJson), \(reqIdJson));"
-                wv.evaluateJavaScript(js) { [weak self] _, err in
+                // Must return a primitive (true) instead of Promise, otherwise WKWebView throws WKErrorJavaScriptResultTypeIsUnsupported
+                let js = "(function(){ if(window.__qys && window.__qys.post){ window.__qys.post(\(textJson), \(optsJson), \(reqIdJson)); return true; } return false; })();"
+                wv.evaluateJavaScript(js) { [weak self] val, err in
                     if let err = err, let cb = self?.pendingPosts.removeValue(forKey: reqId) {
                         cb(PostResult(ok: false, reason: "exception", detail: err.localizedDescription))
+                    } else if let started = val as? Bool, !started, let cb = self?.pendingPosts.removeValue(forKey: reqId) {
+                        cb(PostResult(ok: false, reason: "no_js", detail: "页面自动化未就绪"))
                     }
                 }
             }

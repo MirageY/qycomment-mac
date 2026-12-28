@@ -944,6 +944,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         for dto in config.accounts {
             let s = AccountSession(dto: dto)
             hookSession(s)
+            s.loadAvatarIfNeeded()
             sessions.append(s)
         }
 
@@ -1161,8 +1162,27 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
             let initial = String(s.name.prefix(1))
             let avatar = RoundedBoxView(fill: Theme.accent, border: nil, radius: 16)
-            let avLbl = Theme.makeLabel(initial, font: Theme.bold, color: .white, align: .center)
-            avatar.addSubview(avLbl)
+            avatar.layer?.masksToBounds = true
+            if let avImg = s.avatarImage {
+                let iv = NSImageView()
+                iv.image = avImg
+                iv.imageScaling = .scaleAxesIndependently
+                iv.translatesAutoresizingMaskIntoConstraints = false
+                avatar.addSubview(iv)
+                NSLayoutConstraint.activate([
+                    iv.leadingAnchor.constraint(equalTo: avatar.leadingAnchor),
+                    iv.trailingAnchor.constraint(equalTo: avatar.trailingAnchor),
+                    iv.topAnchor.constraint(equalTo: avatar.topAnchor),
+                    iv.bottomAnchor.constraint(equalTo: avatar.bottomAnchor)
+                ])
+            } else {
+                let avLbl = Theme.makeLabel(initial, font: Theme.bold, color: .white, align: .center)
+                avatar.addSubview(avLbl)
+                NSLayoutConstraint.activate([
+                    avLbl.centerXAnchor.constraint(equalTo: avatar.centerXAnchor),
+                    avLbl.centerYAnchor.constraint(equalTo: avatar.centerYAnchor)
+                ])
+            }
             card.addSubview(avatar)
 
             let nameLbl = Theme.makeLabel(s.name, font: Theme.bold, color: Theme.text)
@@ -1188,8 +1208,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
                 avatar.centerYAnchor.constraint(equalTo: card.centerYAnchor),
                 avatar.widthAnchor.constraint(equalToConstant: 32),
                 avatar.heightAnchor.constraint(equalToConstant: 32),
-                avLbl.centerXAnchor.constraint(equalTo: avatar.centerXAnchor),
-                avLbl.centerYAnchor.constraint(equalTo: avatar.centerYAnchor),
 
                 moreBtn.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -8),
                 moreBtn.centerYAnchor.constraint(equalTo: card.centerYAnchor),
