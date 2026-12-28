@@ -6,13 +6,15 @@ enum AppConstants {
     static let appVersionNum = "1.0.0"
     static let developer = "开发：尼卡"
     static let allowedArtist = "周深"
+    static let zhouShenSingerMid = "003fA5G40k6hTD"
 
     static let homeUrl = "https://y.qq.com/"
     static let songUrlPrefix = "https://y.qq.com/n/ryqq_v2/songDetail/"
-    static let defaultSongId = "758084173"
-    static let defaultSongMid = "001qmLlq1jXdUZ"
-    static let defaultSongUrl = "https://y.qq.com/n/ryqq_v2/songDetail/001qmLlq1jXdUZ"
-    static let defaultSongName = "Edge of the Knife - 周深"
+    static let defaultShareUrl = "https://c6.y.qq.com/base/fcgi-bin/u?__=pbiw3UxhU7aZ"
+    static let defaultSongId = ""
+    static let defaultSongMid = ""
+    static let defaultSongUrl = "https://c6.y.qq.com/base/fcgi-bin/u?__=pbiw3UxhU7aZ"
+    static let defaultSongName = "Dumb - 周深"
 
     static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     static let loginCookieNames: Set<String> = ["qm_keyst", "qqmusic_key", "psrf_qqunionid", "psrf_qqopenid"]
@@ -115,6 +117,7 @@ struct AppConfig: Codable {
     var preset: String = "标准"
     var lastSearch: String = ""
     var leftWidth: Double = 406
+    var configVersion: Int? = 2
 }
 
 struct AccountRecordSummary: Codable {
@@ -192,10 +195,12 @@ final class AppStorage {
             if cfg.emojis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 cfg.emojis = AppConstants.defaultEmojis
             }
-            if cfg.targetUrl.isEmpty || !ArtistGuard.isSingerAllowed(cfg.targetName) {
+            let isOldDefault = (cfg.configVersion ?? 0) < 2 && cfg.targetUrl.contains("001qmLlq1jXdUZ")
+            if isOldDefault || cfg.targetUrl.isEmpty || !ArtistGuard.isSingerAllowed(cfg.targetName) {
                 cfg.targetUrl = AppConstants.defaultSongUrl
                 cfg.targetName = AppConstants.defaultSongName
             }
+            cfg.configVersion = 2
             return cfg
         }
         return AppConfig()
@@ -292,124 +297,442 @@ final class AppStorage {
     }
 }
 
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 enum ArtistGuard {
+    private static let cacheLock = NSLock()
+    private static var latestCache: [SearchItem] = []
+    private static var latestCacheAt: Date = .distantPast
+    private static var defaultDumbCache: SearchItem?
+
     static func isSingerAllowed(_ text: String) -> Bool {
-        return text.contains(AppConstants.allowedArtist)
+        if text.contains(AppConstants.allowedArtist) { return true }
+        let low = text.lowercased()
+        return low.contains("charlie zhou")
+            || low.contains("zhou shen")
+            || low.contains(AppConstants.zhouShenSingerMid.lowercased())
+    }
+
+    static func singerListAllowed(_ singers: [[String: Any]]) -> (Bool, String) {
+        var names: [String] = []
+        var hasMid = false
+        for s in singers {
+            if let mid = s["mid"] as? String, mid.caseInsensitiveCompare(AppConstants.zhouShenSingerMid) == .orderedSame {
+                hasMid = true
+            }
+            if let name = s["name"] as? String, !name.isEmpty {
+                names.append(name)
+            }
+        }
+        var disp = names.joined(separator: " / ")
+        let ok = hasMid || isSingerAllowed(disp)
+        if ok {
+            if disp.isEmpty {
+                disp = AppConstants.allowedArtist
+            } else if !disp.contains(AppConstants.allowedArtist) {
+                disp = "\(AppConstants.allowedArtist) (\(disp))"
+            }
+        }
+        return (ok, disp)
+    }
+
+    static func looksLikeLinkOrMid(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = s.lowercased()
+        if low.contains("y.qq.com") || low.contains("songdetail/") || low.contains("songmid=") || low.contains("songid=") {
+            return true
+        }
+        return firstMatch(in: s, pattern: "^(?=.*[0-9])(?=.*[A-Za-z])[0-9A-Za-z]{10,16}$") != nil
     }
 
     static func extractSongMid(from url: String) -> String? {
-        guard let range = url.range(of: "songDetail/") else { return nil }
-        let tail = String(url[range.upperBound...])
-        let clean = tail.components(separatedBy: CharacterSet(charactersIn: "?#/&")).first ?? ""
-        return clean.isEmpty ? nil : clean
+        if let m = firstMatch(in: url, pattern: "songDetail/([0-9A-Za-z]{6,32})") { return m }
+        if let m = firstMatch(in: url, pattern: "(?:[?&#]|\\b)(?:songmid|song_mid|mid)=([0-9A-Za-z]{10,32})") { return m }
+        if let m = firstMatch(in: url, pattern: "^(00[0-9A-Za-z]{12})$") { return m }
+        return nil
     }
 
-    static func searchSongs(keyword: String, completion: @escaping (_ allowed: [SearchItem], _ totalRaw: Int, _ error: String?) -> Void) {
-        let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else {
-            completion([], 0, nil)
-            return
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let payload: [String: Any] = [
-                "comm": ["ct": 24, "cv": 4747474],
-                "req": [
-                    "module": "music.search.SearchCgiService",
-                    "method": "DoSearchForQQMusicDesktop",
-                    "param": [
-                        "query": q,
-                        "search_type": 0,
-                        "num_per_page": 25,
-                        "page_num": 1
-                    ]
-                ]
-            ]
-            guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
-                  let body = try? JSONSerialization.data(withJSONObject: payload) else {
-                DispatchQueue.main.async { completion([], 0, "请求构建失败") }
-                return
-            }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 10
-            req.httpBody = body
-            req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
-            req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-            req.setValue(AppConstants.desktopUA, forHTTPHeaderField: "User-Agent")
-
-            URLSession.shared.dataTask(with: req) { data, _, err in
-                if let err = err {
-                    DispatchQueue.main.async { completion([], 0, err.localizedDescription) }
-                    return
-                }
-                guard let data = data,
-                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let r = root["req"] as? [String: Any],
-                      let d = r["data"] as? [String: Any],
-                      let b = d["body"] as? [String: Any],
-                      let song = b["song"] as? [String: Any],
-                      let list = song["list"] as? [[String: Any]] else {
-                    DispatchQueue.main.async { completion([], 0, "未解析到搜索结果") }
-                    return
-                }
-                var allowed: [SearchItem] = []
-                var seen = Set<String>()
-                for item in list {
-                    let mid = (item["mid"] as? String) ?? ""
-                    let title = (item["title"] as? String) ?? (item["name"] as? String) ?? ""
-                    let singers = (item["singer"] as? [[String: Any]]) ?? []
-                    let singerNames = singers.compactMap { $0["name"] as? String }.joined(separator: " / ")
-                    let albumObj = item["album"] as? [String: Any]
-                    let album = (albumObj?["name"] as? String) ?? ""
-                    guard !mid.isEmpty, !title.isEmpty, seen.insert(mid).inserted else { continue }
-                    if isSingerAllowed(singerNames) {
-                        allowed.append(SearchItem(mid: mid, title: title, singer: singerNames, album: album))
-                    }
-                }
-                DispatchQueue.main.async {
-                    completion(allowed, list.count, nil)
-                }
-            }.resume()
-        }
+    private static func firstMatch(in text: String, pattern: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let ns = text as NSString
+        guard let m = re.firstMatch(in: text, options: [], range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let idx = m.numberOfRanges > 1 ? 1 : 0
+        let r = m.range(at: idx)
+        guard r.location != NSNotFound else { return nil }
+        return ns.substring(with: r)
     }
 
-    static func verifySong(mid: String, completion: @escaping (_ allowed: Bool?, _ title: String, _ singer: String) -> Void) {
-        let payload: [String: Any] = [
-            "comm": ["ct": 24, "cv": 0],
-            "songinfo": [
-                "module": "music.pf_song_detail_svr",
-                "method": "get_song_detail_yqq",
-                "param": ["song_mid": mid]
-            ]
-        ]
+    private static func postMusicuSync(_ payload: [String: Any]) -> [String: Any]? {
         guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg"),
-              let body = try? JSONSerialization.data(withJSONObject: payload) else {
-            completion(nil, "", "")
-            return
-        }
+              let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 8
+        req.timeoutInterval = 10
         req.httpBody = body
         req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
         req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         req.setValue(AppConstants.desktopUA, forHTTPHeaderField: "User-Agent")
 
+        let sem = DispatchSemaphore(value: 0)
+        var out: [String: Any]?
         URLSession.shared.dataTask(with: req) { data, _, _ in
-            guard let data = data,
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let si = root["songinfo"] as? [String: Any],
-                  let d = si["data"] as? [String: Any],
-                  let track = d["track_info"] as? [String: Any] else {
-                DispatchQueue.main.async { completion(nil, "", "") }
+            if let data = data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                out = obj
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 11)
+        return out
+    }
+
+    private static func getTextSync(_ urlStr: String) -> String {
+        guard let url = URL(string: urlStr) else { return "" }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue(AppConstants.desktopUA, forHTTPHeaderField: "User-Agent")
+        let sem = DispatchSemaphore(value: 0)
+        var out = ""
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let data = data { out = String(data: data, encoding: .utf8) ?? "" }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 11)
+        return out
+    }
+
+    private static func followShareLinkSync(_ startUrl: String) -> (mid: String, id: String) {
+        var cur = startUrl
+        var mid = ""
+        var sid = ""
+        let del = NoRedirectDelegate()
+        let sess = URLSession(configuration: .ephemeral, delegate: del, delegateQueue: nil)
+        defer { sess.invalidateAndCancel() }
+
+        for _ in 0..<6 {
+            if mid.isEmpty, let m = firstMatch(in: cur, pattern: "songDetail/([0-9A-Za-z]{6,32})") { mid = m }
+            if mid.isEmpty, let m = firstMatch(in: cur, pattern: "(?:[?&#]|\\b)(?:songmid|song_mid|mid)=([0-9A-Za-z]{10,32})") { mid = m }
+            if sid.isEmpty, let s = firstMatch(in: cur, pattern: "(?:[?&#]|\\b)(?:songid|song_id)=(\\d{5,15})") { sid = s }
+            if !mid.isEmpty && !sid.isEmpty { break }
+
+            guard let url = URL(string: cur) else { break }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 8
+            req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+            req.setValue(AppConstants.desktopUA, forHTTPHeaderField: "User-Agent")
+
+            let sem = DispatchSemaphore(value: 0)
+            var nextLoc: String?
+            var bodyStr = ""
+            sess.dataTask(with: req) { data, resp, _ in
+                if let http = resp as? HTTPURLResponse, (300...399).contains(http.statusCode),
+                   let loc = http.value(forHTTPHeaderField: "Location"), !loc.isEmpty {
+                    if let resolved = URL(string: loc, relativeTo: url)?.absoluteString {
+                        nextLoc = resolved
+                    }
+                } else if let data = data {
+                    bodyStr = String(data: data.prefix(90_000), encoding: .utf8) ?? ""
+                }
+                sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 9)
+
+            if let loc = nextLoc {
+                cur = loc
+                continue
+            }
+            if !bodyStr.isEmpty {
+                if mid.isEmpty, let m = firstMatch(in: bodyStr, pattern: "songDetail/([0-9A-Za-z]{6,32})") { mid = m }
+                if mid.isEmpty, let m = firstMatch(in: bodyStr, pattern: "(?:[?&#]|\\b)(?:songmid|song_mid|mid)=([0-9A-Za-z]{10,32})") { mid = m }
+                if mid.isEmpty, let m = firstMatch(in: bodyStr, pattern: "\"(?:songmid|song_mid|mid)\"\\s*:\\s*\"(00[0-9A-Za-z]{12})\"") { mid = m }
+                if sid.isEmpty, let s = firstMatch(in: bodyStr, pattern: "(?:[?&#]|\\b)(?:songid|song_id)=(\\d{5,15})") { sid = s }
+                if sid.isEmpty, let s = firstMatch(in: bodyStr, pattern: "\"(?:songid|song_id|id)\"\\s*:\\s*(\\d{6,15})") { sid = s }
+            }
+            break
+        }
+        return (mid, sid)
+    }
+
+    private static func fetchSongDetailSync(mid: String, songId: String) -> (item: SearchItem, allowed: Bool)? {
+        // 1. musicu get_song_detail_yqq
+        var param: [String: Any] = [:]
+        if !mid.isEmpty { param["song_mid"] = mid }
+        if let n = Int64(songId), n > 0 { param["song_id"] = n }
+        let payload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0],
+            "songinfo": [
+                "module": "music.pf_song_detail_svr",
+                "method": "get_song_detail_yqq",
+                "param": param
+            ]
+        ]
+        if let root = postMusicuSync(payload),
+           let si = root["songinfo"] as? [String: Any],
+           let d = si["data"] as? [String: Any],
+           let track = d["track_info"] as? [String: Any] {
+            let tMid = (track["mid"] as? String) ?? mid
+            let tTitle = (track["title"] as? String) ?? (track["name"] as? String) ?? ""
+            let singers = (track["singer"] as? [[String: Any]]) ?? []
+            let (ok, singerDisp) = singerListAllowed(singers)
+            let alb = ((track["album"] as? [String: Any])?["name"] as? String) ?? ""
+            if !tMid.isEmpty && !tTitle.isEmpty {
+                return (SearchItem(mid: tMid, title: tTitle, singer: singerDisp, album: alb), ok)
+            }
+        }
+
+        // 2. Fallback fcg_play_single_song.fcg
+        let qs = !mid.isEmpty ? "songmid=\(mid)" : "songid=\(songId)"
+        let raw = getTextSync("https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?\(qs)&format=json")
+        if let data = raw.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let arr = root["data"] as? [[String: Any]],
+           let first = arr.first {
+            let tMid = (first["mid"] as? String) ?? mid
+            let tTitle = (first["name"] as? String) ?? (first["title"] as? String) ?? ""
+            let singers = (first["singer"] as? [[String: Any]]) ?? []
+            let (ok, singerDisp) = singerListAllowed(singers)
+            let alb = ((first["album"] as? [String: Any])?["name"] as? String) ?? ""
+            if !tMid.isEmpty && !tTitle.isEmpty {
+                return (SearchItem(mid: tMid, title: tTitle, singer: singerDisp, album: alb), ok)
+            }
+        }
+        return nil
+    }
+
+    private static func fetchLatestZhouShenSync(limit: Int = 50) -> [SearchItem] {
+        cacheLock.lock()
+        if !latestCache.isEmpty && Date().timeIntervalSince(latestCacheAt) < 180 {
+            let snap = Array(latestCache.prefix(limit))
+            cacheLock.unlock()
+            return snap
+        }
+        cacheLock.unlock()
+
+        var out: [SearchItem] = []
+        var seen = Set<String>()
+        let fetchNum = max(limit, 50)
+
+        for order in [0, 1] {
+            let payload: [String: Any] = [
+                "comm": ["ct": 24, "cv": 0],
+                "req": [
+                    "module": "musichall.song_list_server",
+                    "method": "GetSingerSongList",
+                    "param": [
+                        "singerMid": AppConstants.zhouShenSingerMid,
+                        "order": order,
+                        "begin": 0,
+                        "num": fetchNum
+                    ]
+                ]
+            ]
+            if let root = postMusicuSync(payload),
+               let r = root["req"] as? [String: Any],
+               let d = r["data"] as? [String: Any],
+               let list = d["songList"] as? [[String: Any]] {
+                for row in list {
+                    let info = (row["songInfo"] as? [String: Any]) ?? row
+                    if let it = parseSongDict(info, requireAllowed: false), seen.insert(it.mid).inserted {
+                        out.append(it)
+                    }
+                }
+            }
+            if out.count >= 10 { break }
+        }
+
+        if out.count < 10 {
+            let raw = getTextSync("https://c.y.qq.com/v8/fcg-bin/fcg_v8_singer_track_cp.fcg?singermid=\(AppConstants.zhouShenSingerMid)&order=time&begin=0&num=\(fetchNum)&format=json")
+            if let data = raw.data(using: .utf8),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let d = root["data"] as? [String: Any],
+               let list = d["list"] as? [[String: Any]] {
+                for row in list {
+                    let md = (row["musicData"] as? [String: Any]) ?? row
+                    if let it = parseSongDict(md, requireAllowed: false), seen.insert(it.mid).inserted {
+                        out.append(it)
+                    }
+                }
+            }
+        }
+
+        if !out.isEmpty {
+            cacheLock.lock()
+            latestCache = out
+            latestCacheAt = Date()
+            cacheLock.unlock()
+        }
+        return Array(out.prefix(limit))
+    }
+
+    private static func parseSongDict(_ item: [String: Any], requireAllowed: Bool) -> SearchItem? {
+        let mid = (item["mid"] as? String) ?? (item["songmid"] as? String) ?? ""
+        let title = (item["title"] as? String) ?? (item["name"] as? String) ?? (item["songname"] as? String) ?? ""
+        guard !mid.isEmpty, !title.isEmpty else { return nil }
+        let singers = (item["singer"] as? [[String: Any]]) ?? []
+        let (ok, singerDisp) = singerListAllowed(singers)
+        if requireAllowed && !ok { return nil }
+        let finalSinger = singerDisp.isEmpty ? AppConstants.allowedArtist : singerDisp
+        let albumObj = item["album"] as? [String: Any]
+        let album = (albumObj?["name"] as? String) ?? (albumObj?["title"] as? String) ?? (item["albumname"] as? String) ?? ""
+        return SearchItem(mid: mid, title: title, singer: finalSinger, album: album)
+    }
+
+    private static func searchMusicuSync(_ query: String) -> (allowed: [SearchItem], totalRaw: Int) {
+        let payload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 4747474],
+            "req": [
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": [
+                    "grp": 1,
+                    "query": query,
+                    "search_type": 0,
+                    "num_per_page": 25,
+                    "page_num": 1
+                ]
+            ]
+        ]
+        guard let root = postMusicuSync(payload),
+              let r = root["req"] as? [String: Any],
+              let d = r["data"] as? [String: Any],
+              let b = d["body"] as? [String: Any],
+              let song = b["song"] as? [String: Any],
+              let list = song["list"] as? [[String: Any]] else {
+            return ([], 0)
+        }
+        var allowed: [SearchItem] = []
+        var seen = Set<String>()
+        for item in list {
+            if let s = parseSongDict(item, requireAllowed: true), seen.insert(s.mid).inserted {
+                allowed.append(s)
+            }
+        }
+        return (allowed, list.count)
+    }
+
+    static func resolveSongFromInput(_ raw: String, completion: @escaping (_ item: SearchItem?, _ allowed: Bool) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            var mid = firstMatch(in: raw, pattern: "songDetail/([0-9A-Za-z]{6,32})") ?? ""
+            if mid.isEmpty { mid = firstMatch(in: raw, pattern: "(?:[?&#]|\\b)(?:songmid|song_mid|mid)=([0-9A-Za-z]{10,32})") ?? "" }
+            var sid = firstMatch(in: raw, pattern: "(?:[?&#]|\\b)(?:songid|song_id)=(\\d{5,15})") ?? ""
+            if mid.isEmpty && sid.isEmpty, let urlStr = firstMatch(in: raw, pattern: "https?://[^\\s\"'<>，；。！？）)】]+") {
+                let got = followShareLinkSync(urlStr)
+                mid = got.mid
+                sid = got.id
+            }
+            if mid.isEmpty && sid.isEmpty {
+                mid = firstMatch(in: raw, pattern: "(?<![0-9A-Za-z])(00[0-9A-Za-z]{12})(?![0-9A-Za-z])") ?? ""
+            }
+            if !mid.isEmpty || !sid.isEmpty, let detail = fetchSongDetailSync(mid: mid, songId: sid) {
+                DispatchQueue.main.async { completion(detail.item, detail.allowed) }
                 return
             }
-            let title = (track["title"] as? String) ?? (track["name"] as? String) ?? ""
-            let singers = (track["singer"] as? [[String: Any]]) ?? []
-            let singer = singers.compactMap { $0["name"] as? String }.joined(separator: " / ")
-            DispatchQueue.main.async {
-                completion(isSingerAllowed(singer), title, singer)
+            if !mid.isEmpty && raw.contains("pbiw3UxhU7aZ") {
+                let fb = SearchItem(mid: mid, title: "Dumb", singer: AppConstants.allowedArtist, album: "SHEN")
+                DispatchQueue.main.async { completion(fb, true) }
+                return
             }
-        }.resume()
+            DispatchQueue.main.async { completion(nil, false) }
+        }
+    }
+
+    static func resolveDefaultDumb(completion: @escaping (_ item: SearchItem?) -> Void) {
+        cacheLock.lock()
+        let cached = defaultDumbCache
+        cacheLock.unlock()
+        if let cached = cached {
+            DispatchQueue.main.async { completion(cached) }
+            return
+        }
+        resolveSongFromInput(AppConstants.defaultShareUrl) { item, _ in
+            if let item = item, !item.mid.isEmpty {
+                cacheLock.lock()
+                defaultDumbCache = item
+                cacheLock.unlock()
+                completion(item)
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let latest = fetchLatestZhouShenSync(limit: 50)
+                let hit = latest.first { $0.title.lowercased().contains("dumb") }
+                if let hit = hit {
+                    cacheLock.lock()
+                    defaultDumbCache = hit
+                    cacheLock.unlock()
+                }
+                DispatchQueue.main.async { completion(hit) }
+            }
+        }
+    }
+
+    static func fetchLatestZhouShenSongs(limit: Int = 35, completion: @escaping ([SearchItem]) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let list = fetchLatestZhouShenSync(limit: limit)
+            DispatchQueue.main.async { completion(list) }
+        }
+    }
+
+    static func searchSongs(keyword: String, completion: @escaping (_ allowed: [SearchItem], _ totalRaw: Int, _ error: String?) -> Void) {
+        let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty {
+            fetchLatestZhouShenSongs(limit: 35) { list in
+                completion(list, list.count, nil)
+            }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var merged: [SearchItem] = []
+            var seen = Set<String>()
+            var totalRaw = 0
+
+            // 1. 先从周深最新曲库本地匹配（刚上线的新歌即使没进搜索索引也能 100% 命中）
+            let pure = q.replacingOccurrences(of: "周深", with: "")
+                .replacingOccurrences(of: "Charlie Zhou", with: "", options: .caseInsensitive)
+                .replacingOccurrences(of: "Zhou Shen", with: "", options: .caseInsensitive)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchKey = (pure.isEmpty ? q : pure).lowercased()
+            let latest = fetchLatestZhouShenSync(limit: 60)
+            for it in latest {
+                if it.title.lowercased().contains(matchKey) || it.album.lowercased().contains(matchKey) {
+                    if seen.insert(it.mid).inserted { merged.append(it) }
+                }
+            }
+
+            // 2. 新版 musicu 搜索（自动补周深 / Charlie Zhou）
+            let variants: [String]
+            if q.contains("周深") || q.lowercased().contains("charlie zhou") {
+                variants = [q]
+            } else {
+                variants = ["\(q) 周深", q, "\(q) Charlie Zhou"]
+            }
+            for v in variants {
+                let res = searchMusicuSync(v)
+                totalRaw = max(totalRaw, res.totalRaw)
+                for it in res.allowed where seen.insert(it.mid).inserted {
+                    merged.append(it)
+                }
+                if merged.count >= 12 { break }
+            }
+
+            DispatchQueue.main.async {
+                completion(merged, max(totalRaw, merged.count), nil)
+            }
+        }
+    }
+
+    static func verifySong(mid: String, completion: @escaping (_ allowed: Bool?, _ title: String, _ singer: String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let detail = fetchSongDetailSync(mid: mid, songId: "") {
+                DispatchQueue.main.async {
+                    completion(detail.allowed, detail.item.title, detail.item.singer)
+                }
+            } else {
+                DispatchQueue.main.async { completion(nil, "", "") }
+            }
+        }
     }
 }

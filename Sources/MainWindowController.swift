@@ -111,6 +111,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         bindEngine()
         loadInitialData()
         selectTab(0)
+        ensureDefaultSongResolved()
 
         uiTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.refreshLiveStats()
@@ -782,7 +783,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         toolbar.addSubview(targetLbl)
 
         searchField = NSTextField()
-        searchField.placeholderString = "搜索周深歌曲，如 Edge of the Knife"
+        searchField.placeholderString = "搜歌名、粘贴QQ音乐链接，或留空点按钮看周深新歌"
         searchField.font = Theme.small
         searchField.target = self
         searchField.action = #selector(onSearchSongs)
@@ -1496,15 +1497,49 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     }
 
     // MARK: - Search Songs (Strictly Zhou Shen)
+    private func ensureDefaultSongResolved() {
+        guard config.targetUrl.contains("c6.y.qq.com") else { return }
+        ArtistGuard.resolveDefaultDumb { [weak self] item in
+            guard let self = self, let item = item, !item.mid.isEmpty else { return }
+            if self.config.targetUrl.contains("c6.y.qq.com") {
+                self.config.targetUrl = AppConstants.songUrlPrefix + item.mid
+                self.config.targetName = "\(item.title) - \(item.singer)"
+                self.targetLbl.stringValue = "当前歌曲：\(self.config.targetName)"
+                self.saveConfig()
+                self.addLog(level: "info", message: "已自动解析默认曲目：\(self.config.targetName)", isRun: false, accId: "")
+            }
+        }
+    }
+
     @objc private func onSearchSongs() {
         let kw = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !kw.isEmpty else {
-            searchDropBox.isHidden = true
-            return
-        }
         config.lastSearch = kw
         saveConfig()
         searchBtn.isEnabled = false
+
+        if !kw.isEmpty && ArtistGuard.looksLikeLinkOrMid(kw) {
+            searchDropBox.isHidden = true
+            ArtistGuard.resolveSongFromInput(kw) { [weak self] item, allowed in
+                guard let self = self else { return }
+                self.searchBtn.isEnabled = true
+                if let item = item, !item.mid.isEmpty {
+                    if !allowed {
+                        self.showAlert("本软件仅支持歌手「周深」的曲目。\n这首歌的歌手是：\(item.singer)，已拦截。")
+                        return
+                    }
+                    self.config.targetUrl = AppConstants.songUrlPrefix + item.mid
+                    self.config.targetName = "\(item.title) - \(item.singer)"
+                    self.targetLbl.stringValue = "当前歌曲：\(self.config.targetName)"
+                    self.saveConfig()
+                    self.activeSession?.navigate(to: self.config.targetUrl)
+                    self.addLog(level: "info", message: "已从分享链接切换目标歌曲：\(self.config.targetName)", isRun: false, accId: "")
+                    return
+                }
+                self.showAlert("未能从该链接中识别到周深曲目，请确认链接完整或改用歌名搜索。")
+            }
+            return
+        }
+
         ArtistGuard.searchSongs(keyword: kw) { [weak self] allowed, totalRaw, err in
             guard let self = self else { return }
             self.searchBtn.isEnabled = true
@@ -1515,9 +1550,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
             if allowed.isEmpty {
                 self.searchDropBox.isHidden = true
                 if totalRaw == 0 {
-                    self.showAlert("未搜索到相关歌曲，请换个关键词试试。")
+                    self.showAlert("未搜索到相关歌曲，可直接粘贴 QQ 音乐分享链接，或留空点「周深搜歌」查看周深最新曲库。")
                 } else {
-                    self.showAlert("本软件仅支持歌手「周深」的曲目。\n本次搜到的 \(totalRaw) 首均非周深曲目，已全部拦截。")
+                    self.showAlert("本软件仅支持歌手「周深」的曲目。\n本次搜到的 \(totalRaw) 首均非周深曲目，可直接粘贴 QQ 音乐分享链接或留空点「周深搜歌」看周深新歌。")
                 }
                 return
             }
@@ -1571,6 +1606,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
         guard ArtistGuard.isSingerAllowed(config.targetName) else {
             showAlert("本软件仅支持周深的歌曲，请先搜索并选择周深的曲目。")
+            return
+        }
+
+        if config.targetUrl.contains("c6.y.qq.com") {
+            startBtn.isEnabled = false
+            ArtistGuard.resolveDefaultDumb { [weak self] item in
+                guard let self = self else { return }
+                self.startBtn.isEnabled = true
+                if let item = item, !item.mid.isEmpty {
+                    self.config.targetUrl = AppConstants.songUrlPrefix + item.mid
+                    self.config.targetName = "\(item.title) - \(item.singer)"
+                    self.targetLbl.stringValue = "当前歌曲：\(self.config.targetName)"
+                    self.saveConfig()
+                    self.onStartClicked()
+                } else {
+                    self.showAlert("未能自动解析《Dumb》歌曲地址，请在顶部搜索框粘贴分享链接或留空点「周深搜歌」选择。")
+                }
+            }
             return
         }
 
