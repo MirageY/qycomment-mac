@@ -260,7 +260,7 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                 completion(true)
                 return
             }
-            guard let self = self, !AppConstants.automationJs.isEmpty else {
+            guard self != nil, !AppConstants.automationJs.isEmpty else {
                 completion(false)
                 return
             }

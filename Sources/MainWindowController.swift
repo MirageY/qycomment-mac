@@ -1809,11 +1809,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     }
 
     // MARK: - SplitView & Window Delegate
-    func splitView(_ splitView: NSSplitView, constrainMinCoordinate ofSubviewAt dividerIndex: Int) -> CGFloat {
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
         return 360
     }
 
-    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate ofSubviewAt dividerIndex: Int) -> CGFloat {
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
         return 560
     }
 
