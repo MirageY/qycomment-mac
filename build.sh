@@ -25,7 +25,7 @@ echo "Using macOS SDK: ${SDK_PATH}"
 
 echo "[1/5] Compiling arm64 slice..."
 swiftc -swift-version 5 -O \
-  -target arm64-apple-macosx12.0 \
+  -target arm64-apple-macosx11.0 \
   -sdk "${SDK_PATH}" \
   -framework Cocoa -framework WebKit -framework Foundation -framework UniformTypeIdentifiers \
   "${SWIFT_FILES[@]}" \
@@ -33,7 +33,7 @@ swiftc -swift-version 5 -O \
 
 echo "[2/5] Compiling x86_64 slice..."
 swiftc -swift-version 5 -O \
-  -target x86_64-apple-macosx12.0 \
+  -target x86_64-apple-macosx11.0 \
   -sdk "${SDK_PATH}" \
   -framework Cocoa -framework WebKit -framework Foundation -framework UniformTypeIdentifiers \
   "${SWIFT_FILES[@]}" \
@@ -58,6 +58,7 @@ codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
 
 echo "[5/5] Packaging ${DMG_NAME}..."
 cp -R "${APP_BUNDLE}" "${DMG_STAGE}/"
+cp "Resources/首次打不开说明.txt" "${DMG_STAGE}/首次打不开说明.txt"
 ln -s /Applications "${DMG_STAGE}/Applications"
 hdiutil create \
   -volname "${APP_NAME}" \
