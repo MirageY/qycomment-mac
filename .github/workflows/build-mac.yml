@@ -1,0 +1,25 @@
+name: Build macOS Universal DMG
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Universal .app & .dmg (arm64 + x86_64)
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Upload DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qycomment-mac-1.0.0-dmg
+          path: build/qycomment-mac-1.0.0.dmg
+          if-no-files-found: error
