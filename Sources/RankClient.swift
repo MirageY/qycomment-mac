@@ -41,7 +41,7 @@ struct RankBoardData {
 final class RankClient {
     static let shared = RankClient()
 
-    private let apiBase = "https://qy.bield.com"
+    private let apiBase = "https://qy.bield.top"
     private let signSecret = "QyShen#2026!BlueWhale$RankKey9v"
     private let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
     private let lock = NSLock()
