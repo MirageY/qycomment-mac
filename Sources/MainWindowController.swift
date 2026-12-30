@@ -84,6 +84,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     private var targetLbl: NSTextField!
     private var searchField: NSTextField!
     private var searchBtn: PillButton!
+    private var singerBtn: PillButton!
+    private var lockCurBtn: PillButton!
     private var searchDropBox: RoundedBoxView!
     private var searchTable: NSTableView!
     private var browserHost: NSView!
@@ -793,6 +795,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         searchBtn = Theme.makePillButton("周深搜歌", bg: Theme.accent, fg: .white, font: Theme.smallBold, radius: 8, target: self, action: #selector(onSearchSongs))
         toolbar.addSubview(searchBtn)
 
+        singerBtn = Theme.makePillButton("周深主页", bg: Theme.bg, fg: Theme.accentDark, font: Theme.smallBold, radius: 8, target: self, action: #selector(onOpenZhouShenHome))
+        toolbar.addSubview(singerBtn)
+
+        lockCurBtn = Theme.makePillButton("锁定当前歌", bg: Theme.ok, fg: .white, font: Theme.smallBold, radius: 8, target: self, action: #selector(onLockCurrentPageSong))
+        toolbar.addSubview(lockCurBtn)
+
         let browserCard = RoundedBoxView(fill: Theme.card, border: Theme.border, radius: 12)
         container.addSubview(browserCard)
 
@@ -850,14 +858,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
             toolbar.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
             toolbar.heightAnchor.constraint(equalToConstant: 46),
 
-            searchBtn.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
+            lockCurBtn.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
+            lockCurBtn.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            lockCurBtn.widthAnchor.constraint(equalToConstant: 84),
+            lockCurBtn.heightAnchor.constraint(equalToConstant: 28),
+
+            singerBtn.trailingAnchor.constraint(equalTo: lockCurBtn.leadingAnchor, constant: -6),
+            singerBtn.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            singerBtn.widthAnchor.constraint(equalToConstant: 72),
+            singerBtn.heightAnchor.constraint(equalToConstant: 28),
+
+            searchBtn.trailingAnchor.constraint(equalTo: singerBtn.leadingAnchor, constant: -6),
             searchBtn.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            searchBtn.widthAnchor.constraint(equalToConstant: 78),
+            searchBtn.widthAnchor.constraint(equalToConstant: 72),
             searchBtn.heightAnchor.constraint(equalToConstant: 28),
 
-            searchField.trailingAnchor.constraint(equalTo: searchBtn.leadingAnchor, constant: -8),
+            searchField.trailingAnchor.constraint(equalTo: searchBtn.leadingAnchor, constant: -6),
             searchField.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            searchField.widthAnchor.constraint(equalToConstant: 220),
+            searchField.widthAnchor.constraint(equalToConstant: 185),
             searchField.heightAnchor.constraint(equalToConstant: 26),
 
             targetLbl.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 14),
@@ -1511,6 +1529,100 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         }
     }
 
+    private func activeOpenedSession() -> AccountSession? {
+        if let cur = activeSession, cur.opened, cur.webView != nil { return cur }
+        return sessions.first { $0.opened && $0.webView != nil }
+    }
+
+    @objc private func onOpenZhouShenHome() {
+        guard let sess = activeOpenedSession() else {
+            showAlert("请先在左侧添加或点开一个账号页面，再点「周深主页」直接浏览选歌。")
+            return
+        }
+        let url = "https://y.qq.com/n/ryqq_v2/singer/\(AppConstants.zhouShenSingerMid)"
+        sess.navigate(to: url)
+        addLog(level: "info", message: "已在右侧浏览器打开周深官方主页，点进《Dumb》或任意周深歌曲后，点右上角「锁定当前歌」即可", isRun: false, accId: "")
+    }
+
+    @objc private func onLockCurrentPageSong() {
+        guard let sess = activeOpenedSession(), let wv = sess.webView else {
+            showAlert("请先在左侧打开一个账号浏览器，并进入目标歌曲页面。")
+            return
+        }
+        let js = """
+        (function(){
+          var href = location.href || '';
+          var title = '';
+          var h1 = document.querySelector('h1.data__name_txt, .data__name_txt, h1');
+          if (h1) title = (h1.textContent || '').trim();
+          if (!title) title = (document.title || '').replace(/\\s*[-–—_]\\s*QQ音乐.*$/i, '').trim();
+          var singers = [];
+          var hasZsMid = false;
+          var links = document.querySelectorAll('a[href*="/singer/"]');
+          for (var i = 0; i < links.length; i++) {
+            var a = links[i];
+            var ah = a.getAttribute('href') || '';
+            var at = (a.textContent || '').trim();
+            if (ah.indexOf('003fA5G40k6hTD') >= 0) hasZsMid = true;
+            if (at && singers.indexOf(at) < 0 && singers.length < 4) singers.push(at);
+          }
+          var bodyHead = (document.body ? (document.body.innerText || '').slice(0, 1200) : '');
+          return JSON.stringify({url: href, title: title, singers: singers.join(' / '), hasZsMid: hasZsMid, bodyHead: bodyHead});
+        })()
+        """
+        wv.evaluateJavaScript(js) { [weak self] res, err in
+            guard let self = self else { return }
+            if let err = err {
+                self.addLog(level: "error", message: "读取当前网页歌曲失败：\(err.localizedDescription)", isRun: false, accId: "")
+                return
+            }
+            guard let raw = res as? String,
+                  let data = raw.data(using: .utf8),
+                  let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                self.showAlert("未能读取当前网页信息，请等页面加载完成后再点「锁定当前歌」。")
+                return
+            }
+            let curUrl = (info["url"] as? String) ?? ""
+            var title = (info["title"] as? String) ?? ""
+            var singers = (info["singers"] as? String) ?? ""
+            let hasZsMid = (info["hasZsMid"] as? Bool) ?? false
+            let bodyHead = (info["bodyHead"] as? String) ?? ""
+
+            guard let mid = ArtistGuard.extractSongMid(from: curUrl) else {
+                self.showAlert("当前浏览器页面不是歌曲详情页。\n请先点「周深主页」或直接在右侧 QQ 音乐网页里点进《Dumb》的歌曲页面，再点「锁定当前歌」。")
+                return
+            }
+            let finishLock: (Bool) -> Void = { ok in
+                if !ok {
+                    self.showAlert("当前网页歌曲的歌手不是「周深」（检测到：\(singers.isEmpty ? "未知" : singers)），本软件仅支持周深曲目。")
+                    return
+                }
+                let cleanTitle = title.isEmpty ? "歌曲 \(mid)" : title
+                let cleanSinger = (singers.isEmpty || !singers.contains(AppConstants.allowedArtist)) ? AppConstants.allowedArtist : singers
+                let target = AppConstants.songUrlPrefix + mid
+                self.config.targetUrl = target
+                self.config.targetName = "\(cleanTitle) - \(cleanSinger)"
+                self.targetLbl.stringValue = "当前歌曲：\(self.config.targetName)"
+                self.saveConfig()
+                self.addLog(level: "ok", message: "已直接锁定右侧网页歌曲：\(self.config.targetName)（\(target)）", isRun: false, accId: "")
+            }
+
+            if hasZsMid || ArtistGuard.isSingerAllowed(singers) || ArtistGuard.isSingerAllowed(title) || ArtistGuard.isSingerAllowed(bodyHead) {
+                finishLock(true)
+            } else {
+                ArtistGuard.verifySong(mid: mid) { allowed, apiTitle, apiSinger in
+                    if allowed == true {
+                        if title.isEmpty { title = apiTitle }
+                        if !apiSinger.isEmpty { singers = apiSinger }
+                        finishLock(true)
+                    } else {
+                        finishLock(false)
+                    }
+                }
+            }
+        }
+    }
+
     @objc private func onSearchSongs() {
         let kw = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         config.lastSearch = kw
@@ -1535,7 +1647,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
                     self.addLog(level: "info", message: "已从分享链接切换目标歌曲：\(self.config.targetName)", isRun: false, accId: "")
                     return
                 }
-                self.showAlert("未能从该链接中识别到周深曲目，请确认链接完整或改用歌名搜索。")
+                if let range = kw.range(of: "https?://[^\\s\"'<>，；。！？）)】]+", options: .regularExpression),
+                   let sess = self.activeOpenedSession() {
+                    let directUrl = String(kw[range])
+                    sess.navigate(to: directUrl)
+                    self.addLog(level: "info", message: "接口未直接解析该链接，已在右侧浏览器打开；跳转至歌曲页后点右上角「锁定当前歌」即可", isRun: false, accId: "")
+                    return
+                }
+                self.showAlert("未能从该链接中识别到周深曲目；可先点右上角「周深主页」进入歌曲页后点「锁定当前歌」。")
             }
             return
         }

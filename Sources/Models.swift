@@ -349,8 +349,14 @@ enum ArtistGuard {
         return firstMatch(in: s, pattern: "^(?=.*[0-9])(?=.*[A-Za-z])[0-9A-Za-z]{10,16}$") != nil
     }
 
+    private static let desktopComm: [String: Any] = ["ct": "19", "cv": "1859", "uin": "0"]
+
+    private static func isAllDigits(_ s: String) -> Bool {
+        return !s.isEmpty && s.allSatisfy { $0.isNumber }
+    }
+
     static func extractSongMid(from url: String) -> String? {
-        if let m = firstMatch(in: url, pattern: "songDetail/([0-9A-Za-z]{6,32})") { return m }
+        if let m = firstMatch(in: url, pattern: "songDetail/([0-9A-Za-z]{5,32})") { return m }
         if let m = firstMatch(in: url, pattern: "(?:[?&#]|\\b)(?:songmid|song_mid|mid)=([0-9A-Za-z]{10,32})") { return m }
         if let m = firstMatch(in: url, pattern: "^(00[0-9A-Za-z]{12})$") { return m }
         return nil
@@ -413,10 +419,13 @@ enum ArtistGuard {
         let sess = URLSession(configuration: .ephemeral, delegate: del, delegateQueue: nil)
         defer { sess.invalidateAndCancel() }
 
-        for _ in 0..<6 {
-            if mid.isEmpty, let m = firstMatch(in: cur, pattern: "songDetail/([0-9A-Za-z]{6,32})") { mid = m }
+        for _ in 0..<8 {
+            if let seg = firstMatch(in: cur, pattern: "songDetail/([0-9A-Za-z]{5,32})") {
+                if isAllDigits(seg) { if sid.isEmpty { sid = seg } }
+                else { if mid.isEmpty { mid = seg } }
+            }
             if mid.isEmpty, let m = firstMatch(in: cur, pattern: "(?:[?&#]|\\b)(?:songmid|song_mid|mid)=([0-9A-Za-z]{10,32})") { mid = m }
-            if sid.isEmpty, let s = firstMatch(in: cur, pattern: "(?:[?&#]|\\b)(?:songid|song_id)=(\\d{5,15})") { sid = s }
+            if sid.isEmpty, let s = firstMatch(in: cur, pattern: "(?:[?&#]|\\b)(?:songid|song_id|id)=(\\d{5,15})") { sid = s }
             if !mid.isEmpty && !sid.isEmpty { break }
 
             guard let url = URL(string: cur) else { break }
@@ -446,11 +455,20 @@ enum ArtistGuard {
                 continue
             }
             if !bodyStr.isEmpty {
-                if mid.isEmpty, let m = firstMatch(in: bodyStr, pattern: "songDetail/([0-9A-Za-z]{6,32})") { mid = m }
+                if let bSeg = firstMatch(in: bodyStr, pattern: "songDetail/([0-9A-Za-z]{5,32})") {
+                    if isAllDigits(bSeg) { if sid.isEmpty { sid = bSeg } }
+                    else { if mid.isEmpty { mid = bSeg } }
+                }
                 if mid.isEmpty, let m = firstMatch(in: bodyStr, pattern: "(?:[?&#]|\\b)(?:songmid|song_mid|mid)=([0-9A-Za-z]{10,32})") { mid = m }
                 if mid.isEmpty, let m = firstMatch(in: bodyStr, pattern: "\"(?:songmid|song_mid|mid)\"\\s*:\\s*\"(00[0-9A-Za-z]{12})\"") { mid = m }
-                if sid.isEmpty, let s = firstMatch(in: bodyStr, pattern: "(?:[?&#]|\\b)(?:songid|song_id)=(\\d{5,15})") { sid = s }
+                if sid.isEmpty, let s = firstMatch(in: bodyStr, pattern: "(?:[?&#]|\\b)(?:songid|song_id|id)=(\\d{5,15})") { sid = s }
                 if sid.isEmpty, let s = firstMatch(in: bodyStr, pattern: "\"(?:songid|song_id|id)\"\\s*:\\s*(\\d{6,15})") { sid = s }
+                if mid.isEmpty && sid.isEmpty,
+                   let jsNext = firstMatch(in: bodyStr, pattern: "(?:location\\.href|location\\.replace|window\\.location)\\s*[=(]\\s*['\"](https?://[^'\"]+)['\"]"),
+                   jsNext != cur {
+                    cur = jsNext
+                    continue
+                }
             }
             break
         }
@@ -458,12 +476,13 @@ enum ArtistGuard {
     }
 
     private static func fetchSongDetailSync(mid: String, songId: String) -> (item: SearchItem, allowed: Bool)? {
-        // 1. musicu get_song_detail_yqq
+        // 1. musicu get_song_detail_yqq (桌面端 comm ct="19" 无需 web sign)
         var param: [String: Any] = [:]
-        if !mid.isEmpty { param["song_mid"] = mid }
-        if let n = Int64(songId), n > 0 { param["song_id"] = n }
+        if !mid.isEmpty && !isAllDigits(mid) { param["song_mid"] = mid }
+        let effId = !songId.isEmpty ? songId : (isAllDigits(mid) ? mid : "")
+        if let n = Int64(effId), n > 0 { param["song_id"] = n }
         let payload: [String: Any] = [
-            "comm": ["ct": 24, "cv": 0],
+            "comm": desktopComm,
             "songinfo": [
                 "module": "music.pf_song_detail_svr",
                 "method": "get_song_detail_yqq",
@@ -485,7 +504,7 @@ enum ArtistGuard {
         }
 
         // 2. Fallback fcg_play_single_song.fcg
-        let qs = !mid.isEmpty ? "songmid=\(mid)" : "songid=\(songId)"
+        let qs = (!mid.isEmpty && !isAllDigits(mid)) ? "songmid=\(mid)" : "songid=\(effId)"
         let raw = getTextSync("https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?\(qs)&format=json")
         if let data = raw.data(using: .utf8),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -518,7 +537,7 @@ enum ArtistGuard {
 
         for order in [0, 1] {
             let payload: [String: Any] = [
-                "comm": ["ct": 24, "cv": 0],
+                "comm": desktopComm,
                 "req": [
                     "module": "musichall.song_list_server",
                     "method": "GetSingerSongList",
@@ -583,7 +602,7 @@ enum ArtistGuard {
 
     private static func searchMusicuSync(_ query: String) -> (allowed: [SearchItem], totalRaw: Int) {
         let payload: [String: Any] = [
-            "comm": ["ct": 24, "cv": 4747474],
+            "comm": desktopComm,
             "req": [
                 "module": "music.search.SearchCgiService",
                 "method": "DoSearchForQQMusicDesktop",
@@ -596,29 +615,68 @@ enum ArtistGuard {
                 ]
             ]
         ]
-        guard let root = postMusicuSync(payload),
-              let r = root["req"] as? [String: Any],
-              let d = r["data"] as? [String: Any],
-              let b = d["body"] as? [String: Any],
-              let song = b["song"] as? [String: Any],
-              let list = song["list"] as? [[String: Any]] else {
-            return ([], 0)
-        }
         var allowed: [SearchItem] = []
         var seen = Set<String>()
-        for item in list {
-            if let s = parseSongDict(item, requireAllowed: true), seen.insert(s.mid).inserted {
-                allowed.append(s)
+        var totalRaw = 0
+        if let root = postMusicuSync(payload),
+           let r = root["req"] as? [String: Any],
+           let d = r["data"] as? [String: Any],
+           let b = d["body"] as? [String: Any],
+           let song = b["song"] as? [String: Any],
+           let list = song["list"] as? [[String: Any]] {
+            totalRaw = list.count
+            for item in list {
+                if let s = parseSongDict(item, requireAllowed: true), seen.insert(s.mid).inserted {
+                    allowed.append(s)
+                }
             }
         }
-        return (allowed, list.count)
+        // Fallback smartbox_new
+        if allowed.isEmpty, let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            let raw = getTextSync("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=\(enc)&format=json&inCharset=utf8&outCharset=utf-8&g_tk=5381&platform=yqq.json&needNewCode=0&utf8=1")
+            if let data = raw.data(using: .utf8),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let d = root["data"] as? [String: Any],
+               let s = d["song"] as? [String: Any],
+               let list = s["itemlist"] as? [[String: Any]] {
+                totalRaw = max(totalRaw, list.count)
+                for it in list {
+                    let singer = (it["singer"] as? String) ?? ""
+                    let mid = (it["mid"] as? String) ?? ""
+                    let title = (it["name"] as? String) ?? ""
+                    if !mid.isEmpty && !title.isEmpty && isSingerAllowed(singer) && seen.insert(mid).inserted {
+                        let disp = singer.contains(AppConstants.allowedArtist) ? singer : "\(AppConstants.allowedArtist) (\(singer))"
+                        allowed.append(SearchItem(mid: mid, title: title, singer: disp, album: ""))
+                    }
+                }
+            }
+        }
+        // Fallback client_search_cp
+        if allowed.isEmpty, let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            let raw = getTextSync("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=\(enc)&format=json&p=1&n=25&cr=1&new_json=1&t=0")
+            if let data = raw.data(using: .utf8),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let d = root["data"] as? [String: Any],
+               let s = d["song"] as? [String: Any],
+               let list = s["list"] as? [[String: Any]] {
+                totalRaw = max(totalRaw, list.count)
+                for it in list {
+                    if let sItem = parseSongDict(it, requireAllowed: true), seen.insert(sItem.mid).inserted {
+                        allowed.append(sItem)
+                    }
+                }
+            }
+        }
+        return (allowed, totalRaw)
     }
 
     static func resolveSongFromInput(_ raw: String, completion: @escaping (_ item: SearchItem?, _ allowed: Bool) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            var mid = firstMatch(in: raw, pattern: "songDetail/([0-9A-Za-z]{6,32})") ?? ""
+            let detailSeg = firstMatch(in: raw, pattern: "songDetail/([0-9A-Za-z]{5,32})") ?? ""
+            var mid = (!detailSeg.isEmpty && !isAllDigits(detailSeg)) ? detailSeg : ""
+            var sid = (!detailSeg.isEmpty && isAllDigits(detailSeg)) ? detailSeg : ""
             if mid.isEmpty { mid = firstMatch(in: raw, pattern: "(?:[?&#]|\\b)(?:songmid|song_mid|mid)=([0-9A-Za-z]{10,32})") ?? "" }
-            var sid = firstMatch(in: raw, pattern: "(?:[?&#]|\\b)(?:songid|song_id)=(\\d{5,15})") ?? ""
+            if sid.isEmpty { sid = firstMatch(in: raw, pattern: "(?:[?&#]|\\b)(?:songid|song_id|id)=(\\d{5,15})") ?? "" }
             if mid.isEmpty && sid.isEmpty, let urlStr = firstMatch(in: raw, pattern: "https?://[^\\s\"'<>，；。！？）)】]+") {
                 let got = followShareLinkSync(urlStr)
                 mid = got.mid
@@ -631,8 +689,8 @@ enum ArtistGuard {
                 DispatchQueue.main.async { completion(detail.item, detail.allowed) }
                 return
             }
-            if !mid.isEmpty && raw.contains("pbiw3UxhU7aZ") {
-                let fb = SearchItem(mid: mid, title: "Dumb", singer: AppConstants.allowedArtist, album: "SHEN")
+            if (!mid.isEmpty || !sid.isEmpty) && raw.contains("pbiw3UxhU7aZ") {
+                let fb = SearchItem(mid: mid.isEmpty ? sid : mid, title: "Dumb", singer: AppConstants.allowedArtist, album: "SHEN")
                 DispatchQueue.main.async { completion(fb, true) }
                 return
             }
