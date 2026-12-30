@@ -44,6 +44,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     private var paneCopy: NSView!
     private var paneLog: NSView!
     private var paneHistory: NSView!
+    private var paneRank: NSView!
+
+    // Rank tab
+    private var rankGlobalLbl: NSTextField!
+    private var rankMeLbl: NSTextField!
+    private var rankStatusLbl: NSTextField!
+    private var rankSubBtns: [PillButton] = []
+    private var rankSongBar: NSView!
+    private var rankSongPopup: NSPopUpButton!
+    private var rankStack: NSStackView!
+    private var rankTab: String = "day"
+    private var rankSong: String = "Dumb"
+    private var rankRunToken: Int = 0
+    private var rankReportedSent: Int = 0
+    private var rankEventSeq: Int = 0
 
     // Accounts tab
     private var selAllBtn: PillButton!
@@ -114,6 +129,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         loadInitialData()
         selectTab(0)
         ensureDefaultSongResolved()
+        RankClient.shared.backfillHistory(history) { [weak self] added in
+            if added > 0 {
+                self?.addLog(level: "info", message: "已自动补录历史评论 \(added) 条到应援榜", isRun: false, accId: "")
+            }
+        }
 
         uiTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.refreshLiveStats()
@@ -273,7 +293,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         let tabBar = RoundedBoxView(fill: Theme.tabIdle, border: Theme.border, radius: 10)
         container.addSubview(tabBar)
 
-        let tabTitles = ["账号", "策略", "文案", "日志", "历史"]
+        let tabTitles = ["账号", "策略", "文案", "日志", "历史", "榜单"]
         let tabStack = NSStackView()
         tabStack.orientation = .horizontal
         tabStack.spacing = 3
@@ -305,8 +325,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         paneCopy = buildCopyPane()
         paneLog = buildLogPane()
         paneHistory = buildHistoryPane()
+        paneRank = buildRankPane()
 
-        for p in [paneAccounts!, paneParams!, paneCopy!, paneLog!, paneHistory!] {
+        for p in [paneAccounts!, paneParams!, paneCopy!, paneLog!, paneHistory!, paneRank!] {
             p.translatesAutoresizingMaskIntoConstraints = false
             contentHost.addSubview(p)
             NSLayoutConstraint.activate([
@@ -776,6 +797,304 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         return v
     }
 
+    // MARK: - Tab 5: Leaderboard (榜单)
+    private func buildRankPane() -> NSView {
+        let v = NSView()
+
+        let hero = RoundedBoxView(fill: Theme.accentDark, border: Theme.accentDark, radius: 11)
+        v.addSubview(hero)
+
+        rankGlobalLbl = Theme.makeLabel("全员今日：— ｜ 本周：— ｜ 累计：—", font: Theme.smallBold, color: .white)
+        let heroSub = Theme.makeLabel("深海应援榜 · 实时累计统计", font: Theme.tiny, color: NSColor(srgbRed: 205/255, green: 224/255, blue: 250/255, alpha: 1))
+        let refreshBtn = Theme.makePillButton("刷新", bg: NSColor(srgbRed: 46/255, green: 104/255, blue: 188/255, alpha: 1), fg: .white, font: Theme.tiny, radius: 7, target: self, action: #selector(onRankRefresh))
+        hero.addSubview(rankGlobalLbl)
+        hero.addSubview(heroSub)
+        hero.addSubview(refreshBtn)
+
+        let meBox = RoundedBoxView(fill: Theme.soft2, border: Theme.border, radius: 10)
+        v.addSubview(meBox)
+        let prof = RankClient.shared.loadProfile()
+        rankMeLbl = NSTextField(wrappingLabelWithString: "\(prof.nickname) · 同步码 \(prof.userId)")
+        rankMeLbl.font = Theme.tiny
+        rankMeLbl.textColor = Theme.text
+        rankMeLbl.translatesAutoresizingMaskIntoConstraints = false
+        let copyBtn = Theme.makePillButton("复制码", bg: Theme.card, fg: Theme.accentDark, font: Theme.tiny, radius: 6, target: self, action: #selector(onRankCopyCode))
+        let editBtn = Theme.makePillButton("改昵称/合并", bg: Theme.accent, fg: .white, font: Theme.tiny, radius: 6, target: self, action: #selector(onRankEditProfile))
+        meBox.addSubview(rankMeLbl)
+        meBox.addSubview(copyBtn)
+        meBox.addSubview(editBtn)
+
+        let subStack = NSStackView()
+        subStack.orientation = .horizontal
+        subStack.spacing = 4
+        subStack.distribution = .fillEqually
+        subStack.translatesAutoresizingMaskIntoConstraints = false
+        v.addSubview(subStack)
+
+        rankSubBtns = []
+        let subTitles = ["今日榜", "周榜", "总榜", "单曲榜"]
+        for (i, t) in subTitles.enumerated() {
+            let b = Theme.makePillButton(t, bg: i == 0 ? Theme.accent : Theme.tabIdle, fg: i == 0 ? .white : Theme.sub, font: Theme.tiny, radius: 7, target: self, action: #selector(onRankSubTab(_:)))
+            b.tag = i
+            rankSubBtns.append(b)
+            subStack.addArrangedSubview(b)
+        }
+
+        rankSongBar = NSView()
+        rankSongBar.translatesAutoresizingMaskIntoConstraints = false
+        rankSongBar.isHidden = true
+        v.addSubview(rankSongBar)
+        let songLbl = Theme.makeLabel("曲目：", font: Theme.tiny, color: Theme.sub)
+        rankSongPopup = NSPopUpButton()
+        rankSongPopup.font = Theme.tiny
+        rankSongPopup.target = self
+        rankSongPopup.action = #selector(onRankSongChanged)
+        rankSongPopup.translatesAutoresizingMaskIntoConstraints = false
+        rankSongPopup.addItems(withTitles: ["Dumb", "Edge of the Knife"])
+        rankSongBar.addSubview(songLbl)
+        rankSongBar.addSubview(rankSongPopup)
+
+        rankStatusLbl = Theme.makeLabel("点「刷新」加载实时榜单", font: Theme.tiny, color: Theme.sub)
+        v.addSubview(rankStatusLbl)
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        let doc = FlippedView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        rankStack = NSStackView()
+        rankStack.orientation = .vertical
+        rankStack.alignment = .leading
+        rankStack.spacing = 6
+        rankStack.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(rankStack)
+        scroll.documentView = doc
+        v.addSubview(scroll)
+
+        NSLayoutConstraint.activate([
+            hero.leadingAnchor.constraint(equalTo: v.leadingAnchor),
+            hero.trailingAnchor.constraint(equalTo: v.trailingAnchor),
+            hero.topAnchor.constraint(equalTo: v.topAnchor, constant: 2),
+            hero.heightAnchor.constraint(equalToConstant: 56),
+
+            rankGlobalLbl.leadingAnchor.constraint(equalTo: hero.leadingAnchor, constant: 10),
+            rankGlobalLbl.trailingAnchor.constraint(lessThanOrEqualTo: refreshBtn.leadingAnchor, constant: -8),
+            rankGlobalLbl.topAnchor.constraint(equalTo: hero.topAnchor, constant: 9),
+
+            heroSub.leadingAnchor.constraint(equalTo: hero.leadingAnchor, constant: 10),
+            heroSub.topAnchor.constraint(equalTo: rankGlobalLbl.bottomAnchor, constant: 4),
+
+            refreshBtn.trailingAnchor.constraint(equalTo: hero.trailingAnchor, constant: -10),
+            refreshBtn.centerYAnchor.constraint(equalTo: hero.centerYAnchor),
+            refreshBtn.widthAnchor.constraint(equalToConstant: 54),
+            refreshBtn.heightAnchor.constraint(equalToConstant: 26),
+
+            meBox.leadingAnchor.constraint(equalTo: v.leadingAnchor),
+            meBox.trailingAnchor.constraint(equalTo: v.trailingAnchor),
+            meBox.topAnchor.constraint(equalTo: hero.bottomAnchor, constant: 8),
+            meBox.heightAnchor.constraint(equalToConstant: 46),
+
+            editBtn.trailingAnchor.constraint(equalTo: meBox.trailingAnchor, constant: -8),
+            editBtn.centerYAnchor.constraint(equalTo: meBox.centerYAnchor),
+            editBtn.widthAnchor.constraint(equalToConstant: 78),
+            editBtn.heightAnchor.constraint(equalToConstant: 24),
+
+            copyBtn.trailingAnchor.constraint(equalTo: editBtn.leadingAnchor, constant: -5),
+            copyBtn.centerYAnchor.constraint(equalTo: meBox.centerYAnchor),
+            copyBtn.widthAnchor.constraint(equalToConstant: 52),
+            copyBtn.heightAnchor.constraint(equalToConstant: 24),
+
+            rankMeLbl.leadingAnchor.constraint(equalTo: meBox.leadingAnchor, constant: 8),
+            rankMeLbl.trailingAnchor.constraint(equalTo: copyBtn.leadingAnchor, constant: -6),
+            rankMeLbl.centerYAnchor.constraint(equalTo: meBox.centerYAnchor),
+
+            subStack.leadingAnchor.constraint(equalTo: v.leadingAnchor),
+            subStack.trailingAnchor.constraint(equalTo: v.trailingAnchor),
+            subStack.topAnchor.constraint(equalTo: meBox.bottomAnchor, constant: 8),
+            subStack.heightAnchor.constraint(equalToConstant: 26),
+
+            rankSongBar.leadingAnchor.constraint(equalTo: v.leadingAnchor),
+            rankSongBar.trailingAnchor.constraint(equalTo: v.trailingAnchor),
+            rankSongBar.topAnchor.constraint(equalTo: subStack.bottomAnchor, constant: 6),
+            rankSongBar.heightAnchor.constraint(equalToConstant: 26),
+
+            songLbl.leadingAnchor.constraint(equalTo: rankSongBar.leadingAnchor, constant: 2),
+            songLbl.centerYAnchor.constraint(equalTo: rankSongBar.centerYAnchor),
+            rankSongPopup.leadingAnchor.constraint(equalTo: songLbl.trailingAnchor, constant: 6),
+            rankSongPopup.centerYAnchor.constraint(equalTo: rankSongBar.centerYAnchor),
+            rankSongPopup.widthAnchor.constraint(equalToConstant: 210),
+
+            rankStatusLbl.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 2),
+            rankStatusLbl.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -2),
+            rankStatusLbl.topAnchor.constraint(equalTo: rankSongBar.bottomAnchor, constant: 6),
+
+            scroll.leadingAnchor.constraint(equalTo: v.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: v.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: rankStatusLbl.bottomAnchor, constant: 6),
+            scroll.bottomAnchor.constraint(equalTo: v.bottomAnchor),
+
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            rankStack.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+            rankStack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -4),
+            rankStack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 2),
+            rankStack.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -6)
+        ])
+        return v
+    }
+
+    @objc private func onRankRefresh() {
+        loadRankBoard()
+    }
+
+    @objc private func onRankSubTab(_ sender: NSButton) {
+        let keys = ["day", "week", "total", "song"]
+        let idx = max(0, min(keys.count - 1, sender.tag))
+        rankTab = keys[idx]
+        if rankTab == "song" {
+            let cur = config.targetName.components(separatedBy: " - ").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !cur.isEmpty { rankSong = cur }
+        }
+        for (i, b) in rankSubBtns.enumerated() {
+            let on = (i == idx)
+            b.bgColor = on ? Theme.accent : Theme.tabIdle
+            b.fgColor = on ? .white : Theme.sub
+            b.refreshAppearance()
+        }
+        rankSongBar.isHidden = (rankTab != "song")
+        loadRankBoard()
+    }
+
+    @objc private func onRankSongChanged() {
+        if let sel = rankSongPopup.titleOfSelectedItem, !sel.isEmpty {
+            rankSong = sel
+            loadRankBoard()
+        }
+    }
+
+    @objc private func onRankCopyCode() {
+        let code = RankClient.shared.loadProfile().userId
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(code, forType: .string)
+        addLog(level: "info", message: "已复制榜单同步码：\(code)", isRun: false, accId: "")
+        showAlert("已复制同步码：\(code)\n在手机或 Windows 端填入同一个同步码，多端评论将自动合并统计。")
+    }
+
+    @objc private func onRankEditProfile() {
+        let cur = RankClient.shared.loadProfile()
+        let alert = NSAlert()
+        alert.messageText = "榜单昵称与多端同步"
+        alert.informativeText = "可修改排行榜展示昵称；多台设备填同一个同步码即可合并评论总数："
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 64))
+        let nickTf = NSTextField(frame: NSRect(x: 0, y: 36, width: 300, height: 24))
+        nickTf.stringValue = cur.nickname
+        nickTf.placeholderString = "展示昵称（最多 20 字）"
+        let codeTf = NSTextField(frame: NSRect(x: 0, y: 4, width: 300, height: 24))
+        codeTf.stringValue = cur.userId
+        codeTf.placeholderString = "多端同步码（如 ZS8K3M2P）"
+        box.addSubview(nickTf)
+        box.addSubview(codeTf)
+        alert.accessoryView = box
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        RankClient.shared.updateProfile(nickname: nickTf.stringValue, syncCode: codeTf.stringValue) { [weak self] p, _ in
+            guard let self = self else { return }
+            self.addLog(level: "info", message: "榜单档案已更新：\(p.nickname)（同步码 \(p.userId)）", isRun: false, accId: "")
+            self.loadRankBoard()
+        }
+    }
+
+    private func loadRankBoard() {
+        rankSongBar.isHidden = (rankTab != "song")
+        rankStatusLbl.stringValue = "正在加载实时榜单…"
+        let curTab = rankTab
+        let curSong = rankSong
+        RankClient.shared.fetchBoard(tab: curTab, song: curSong) { [weak self] board in
+            guard let self = self else { return }
+            if !board.ok {
+                self.rankStatusLbl.stringValue = board.errorMsg
+                return
+            }
+            self.rankGlobalLbl.stringValue = "全员今日 \(board.globalToday) ｜ 本周 \(board.globalWeek) ｜ 累计 \(board.globalTotal)"
+            let prof = RankClient.shared.loadProfile()
+            let myNick = board.meNickname.isEmpty ? prof.nickname : board.meNickname
+            let rankTxt: String
+            if board.meRank > 0 {
+                let tail = board.meRank == 1 ? " 🎉" : (board.meGapToPrev > 0 ? " 差上名\(board.meGapToPrev)" : "")
+                rankTxt = "第\(board.meRank)名(\(board.meCount)条)\(tail)"
+            } else {
+                rankTxt = "暂未上榜"
+            }
+            self.rankMeLbl.stringValue = "\(myNick) · 码:\(prof.userId)\n\(rankTxt) ｜ 总计 \(board.meTotalAll)"
+
+            self.rankSongPopup.removeAllItems()
+            self.rankSongPopup.addItems(withTitles: board.songs)
+            self.rankSongPopup.selectItem(withTitle: board.song)
+            self.rankSong = board.song
+
+            for v in self.rankStack.arrangedSubviews {
+                self.rankStack.removeArrangedSubview(v)
+                v.removeFromSuperview()
+            }
+            for row in board.list {
+                let card = RoundedBoxView(
+                    fill: row.isMe ? NSColor(srgbRed: 232/255, green: 242/255, blue: 255/255, alpha: 1) : Theme.soft2,
+                    border: row.isMe ? Theme.accent : Theme.border,
+                    radius: 8
+                )
+                let medal: String
+                switch row.rank {
+                case 1: medal = "🥇 #1"
+                case 2: medal = "🥈 #2"
+                case 3: medal = "🥉 #3"
+                default: medal = "#\(row.rank)"
+                }
+                let left = Theme.makeLabel("\(medal)  \(row.nickname)\(row.isMe ? "（我）" : "")", font: Theme.smallBold, color: Theme.text)
+                let right = Theme.makeLabel("\(row.count) 条", font: Theme.smallBold, color: Theme.accentDark, align: .right)
+                card.addSubview(left)
+                card.addSubview(right)
+                self.rankStack.addArrangedSubview(card)
+                NSLayoutConstraint.activate([
+                    card.widthAnchor.constraint(equalTo: self.rankStack.widthAnchor),
+                    card.heightAnchor.constraint(equalToConstant: 32),
+                    left.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+                    left.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -8),
+                    left.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+                    right.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+                    right.centerYAnchor.constraint(equalTo: card.centerYAnchor)
+                ])
+            }
+            let tabLabel: String
+            switch curTab {
+            case "week": tabLabel = "周榜"
+            case "total": tabLabel = "总榜"
+            case "song": tabLabel = "《\(board.song)》榜 · 本曲共 \(board.globalSongTotal) 条"
+            default: tabLabel = "今日榜"
+            }
+            self.rankStatusLbl.stringValue = board.list.isEmpty
+                ? "\(tabLabel) 暂无数据，发评后自动计入"
+                : "\(tabLabel) Top \(board.list.count) · 共 \(board.usersCount) 人上榜"
+        }
+    }
+
+    private func flushRankDelta(force: Bool, songOverride: String? = nil, sentOverride: Int? = nil) {
+        let curSent = sentOverride ?? engine.stats.sent
+        let delta = curSent - rankReportedSent
+        if delta <= 0 { return }
+        if !force && delta < 5 { return }
+        rankReportedSent = curSent
+        rankEventSeq += 1
+        let tok = rankRunToken
+        let evtId = "\(tok)_\(rankEventSeq)"
+        let songName = songOverride ?? config.targetName
+        RankClient.shared.reportDelta(song: songName, delta: delta, eventId: evtId) { [weak self] ok in
+            guard let self = self, !ok, self.rankRunToken == tok else { return }
+            self.rankReportedSent = max(0, self.rankReportedSent - delta)
+        }
+    }
+
     // MARK: - Right Browser Stage
     private func buildRightStage(in container: NSView) {
         let toolbar = RoundedBoxView(fill: Theme.card, border: Theme.border, radius: 12)
@@ -927,6 +1246,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         }
         engine.onFinished = { [weak self] rec in
             guard let self = self else { return }
+            self.flushRankDelta(force: true, songOverride: rec.songName, sentOverride: rec.totalSent)
             self.history.insert(rec, at: 0)
             AppStorage.shared.saveHistory(self.history)
             self.renderHistoryCards()
@@ -1028,13 +1348,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
     private func selectTab(_ idx: Int) {
         activeTab = idx
-        let titles = ["账号管理", "策略参数", "评论文案", "运行日志", "历史记录"]
+        let titles = ["账号管理", "策略参数", "评论文案", "运行日志", "历史记录", "深海应援榜"]
         let hints = [
             "独立环境 · 登录一次自动保存",
             "选好方案后点上方「▶ 开始增评」",
             "每行一条，发表时随机抽取",
             "可按账号筛选或导出日志",
-            "任务结束后自动留档，支持导出"
+            "任务结束后自动留档，支持导出",
+            "今日 / 周榜 / 总榜 / 单曲榜 · 支持多端合并"
         ]
         pageTitleLbl.stringValue = titles[idx]
         pageHintLbl.stringValue = hints[idx]
@@ -1044,6 +1365,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         paneCopy.isHidden = idx != 2
         paneLog.isHidden = idx != 3
         paneHistory.isHidden = idx != 4
+        paneRank.isHidden = idx != 5
 
         for (i, b) in tabButtons.enumerated() {
             let active = (i == idx)
@@ -1053,6 +1375,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
             b.refreshAppearance()
         }
         if idx == 4 { renderHistoryCards() }
+        if idx == 5 { loadRankBoard() }
     }
 
     // MARK: - Accounts Actions
@@ -1753,6 +2076,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         saveConfig()
         selectTab(3)
 
+        rankRunToken = Int(Date().timeIntervalSince1970)
+        rankReportedSent = 0
+        rankEventSeq = 0
         engine.start(
             accounts: chosen,
             targetUrl: config.targetUrl,
@@ -1790,6 +2116,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
         let st = engine.stats
         if running {
+            flushRankDelta(force: false)
             statusLbl.stringValue = paused ? "已暂停" : "运行中"
             statusLbl.textColor = paused ? Theme.warn : Theme.ok
             let mm = st.elapsedSec / 60

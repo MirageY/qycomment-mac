@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="Q音增评助手"
-VERSION="1.0.1"
+VERSION="1.0.2"
 DMG_NAME="qycomment-mac-${VERSION}.dmg"
 BUILD_DIR="build"
 APP_BUNDLE="${BUILD_DIR}/${APP_NAME}.app"
@@ -13,6 +13,7 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources" "${DM
 
 SWIFT_FILES=(
   Sources/Models.swift
+  Sources/RankClient.swift
   Sources/AccountSession.swift
   Sources/CommentEngine.swift
   Sources/Theme.swift
