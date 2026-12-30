@@ -2,8 +2,8 @@ import Foundation
 
 enum AppConstants {
     static let appName = "Q音增评助手"
-    static let appVersion = "v1.0.0"
-    static let appVersionNum = "1.0.0"
+    static let appVersion = "v1.0.1"
+    static let appVersionNum = "1.0.1"
     static let developer = "开发：尼卡"
     static let allowedArtist = "周深"
     static let zhouShenSingerMid = "003fA5G40k6hTD"
