@@ -1862,9 +1862,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
             showAlert("请先在左侧添加或点开一个账号页面，再点「周深主页」直接浏览选歌。")
             return
         }
-        let url = "https://y.qq.com/n/ryqq_v2/singer/\(AppConstants.zhouShenSingerMid)"
+        let url = "https://y.qq.com/n/ryqq_v2/search?w=%E5%91%A8%E6%B7%B1&t=song&remoteplace=txt.yqq.top"
         sess.navigate(to: url)
-        addLog(level: "info", message: "已在右侧浏览器打开周深官方主页，点进《Dumb》或任意周深歌曲后，点右上角「锁定当前歌」即可", isRun: false, accId: "")
+        addLog(level: "info", message: "已在右侧浏览器打开周深歌曲列表页，点进《Dumb》或任意周深歌曲后，点右上角「锁定当前歌」即可", isRun: false, accId: "")
     }
 
     @objc private func onLockCurrentPageSong() {

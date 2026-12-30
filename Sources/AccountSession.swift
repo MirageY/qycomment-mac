@@ -18,6 +18,7 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     var opened: Bool = false
     var loggedIn: Bool = false
+    var loginExpire: Int64 = 0
     var pausedByUser: Bool = false
     var statusText: String = "未打开"
     var sentCount: Int = 0
@@ -33,6 +34,10 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var cookieCheckTimer: Timer?
     private var pumpTimer: Timer?
     private var lastProfileCheck: Date = .distantPast
+    private var lastRefreshAttempt: Date = .distantPast
+    private var refreshingLogin: Bool = false
+    private var lastCheckedKey: String = ""
+    private var serverInvalidKey: String = ""
 
     var onStateChanged: (() -> Void)?
     var onLog: ((String, String) -> Void)?
@@ -185,12 +190,25 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         guard let store = websiteDataStore else { return }
         store.httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self = self else { return }
-            let qqCookies = cookies.filter { $0.domain.contains("qq.com") }
+            let nowDate = Date()
+            let qqCookies = cookies.filter { c in
+                guard c.domain.contains("qq.com") else { return false }
+                if let exp = c.expiresDate, exp <= nowDate { return false }
+                return true
+            }
             var foundKey = false
+            var currentKey = ""
+            var keyExpUnix: Int64 = 0
             for c in qqCookies {
                 if AppConstants.loginCookieNames.contains(c.name) && !c.value.isEmpty {
                     foundKey = true
-                    break
+                    if currentKey.isEmpty || c.name == "qm_keyst" {
+                        currentKey = c.value
+                    }
+                    if let exp = c.expiresDate {
+                        let u = Int64(exp.timeIntervalSince1970)
+                        if keyExpUnix == 0 || u < keyExpUnix { keyExpUnix = u }
+                    }
                 }
             }
             if foundKey {
@@ -199,21 +217,41 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             let cookieMap = Dictionary(qqCookies.map { ($0.name, $0.value) }, uniquingKeysWith: { _, b in b })
             let cookieHeader = qqCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
             DispatchQueue.main.async {
-                let changed = (self.loggedIn != foundKey)
-                self.loggedIn = foundKey
-                if foundKey {
-                    if self.statusText == "未登录" || self.statusText == "正在加载…" || self.statusText == "未打开" {
+                if keyExpUnix > 0 {
+                    self.loginExpire = keyExpUnix
+                }
+                let keyChanged = (!currentKey.isEmpty && currentKey != self.lastCheckedKey)
+                if keyChanged {
+                    self.lastCheckedKey = currentKey
+                    if currentKey != self.serverInvalidKey {
+                        self.serverInvalidKey = ""
+                    }
+                }
+                let effectiveLoggedIn = foundKey && (currentKey.isEmpty || currentKey != self.serverInvalidKey)
+                let changed = (self.loggedIn != effectiveLoggedIn)
+                self.loggedIn = effectiveLoggedIn
+                if effectiveLoggedIn {
+                    if self.statusText == "未登录" || self.statusText == "正在加载…" || self.statusText == "未打开" || self.statusText == "登录已失效" {
                         self.statusText = "已登录"
                     }
                     let needsNick = (!self.customName && Self.isPlaceholderName(self.name))
-                    let interval: TimeInterval = needsNick ? 5.0 : 30.0
-                    if (changed || Date().timeIntervalSince(self.lastProfileCheck) > interval) {
+                    let interval: TimeInterval = needsNick ? 5.0 : 45.0
+                    if changed || keyChanged || Date().timeIntervalSince(self.lastProfileCheck) > interval {
                         self.lastProfileCheck = Date()
-                        self.fetchProfile(cookieMap: cookieMap, cookieHeader: cookieHeader)
+                        self.fetchProfile(cookieMap: cookieMap, cookieHeader: cookieHeader, currentKey: currentKey)
+                    }
+                    let nowUnix = Int64(Date().timeIntervalSince1970)
+                    if self.loginExpire > 0 && self.loginExpire - nowUnix < 129600 && Date().timeIntervalSince(self.lastRefreshAttempt) > 600 {
+                        self.tryAutoRefreshLogin()
                     }
                 } else {
-                    if self.statusText == "正在加载…" || self.statusText == "已登录" {
-                        self.statusText = "未登录"
+                    if !foundKey {
+                        self.loginExpire = 0
+                        if self.statusText == "正在加载…" || self.statusText == "已登录" {
+                            self.statusText = "未登录"
+                        }
+                    } else {
+                        self.statusText = "登录已失效"
                     }
                 }
                 if changed {
@@ -247,7 +285,7 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         return Int64(hash & 0x7fffffff)
     }
 
-    private func fetchProfile(cookieMap: [String: String], cookieHeader: String) {
+    private func fetchProfile(cookieMap: [String: String], cookieHeader: String, currentKey: String) {
         let js = """
         (function(){
           try {
@@ -256,9 +294,16 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
               if (!s || s.length > 40) return true;
               return /^(登录|登陆|马上登录|立即登录|开通|QQ音乐|绿钻|退出)/.test(s);
             }
-            var nick = '', avatar = '';
+            var nick = '', avatar = '', domState = 'unknown';
             var box = document.querySelector('.mod_top_login');
             if (box) {
+              var lk = box.querySelector('.top_login__link');
+              var bt = (box.innerText || '').replace(/\\s+/g, '');
+              if ((lk && /^(登录|登陆|立即登录)$/.test((lk.innerText || '').trim())) || /^(登录|登陆)$/.test(bt)) {
+                domState = 'no';
+              } else if (bt.length > 0) {
+                domState = 'yes';
+              }
               var imgs = box.querySelectorAll('img');
               for (var i = 0; i < imgs.length; i++) {
                 var src = imgs[i].getAttribute('src') || imgs[i].src || '';
@@ -270,12 +315,9 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                 var cand = box.querySelector('.popup_user__name,.top_login__name,.user_name,[class*="nick"],[class*="name"]');
                 if (cand) { var ct = (cand.innerText || '').trim(); if (!bad(ct)) nick = ct; }
               }
-              if (!nick) {
-                var lk = box.querySelector('.top_login__link');
-                if (lk) {
-                  var lt = (lk.getAttribute('title') || lk.innerText || '').trim();
-                  if (!bad(lt)) nick = lt;
-                }
+              if (!nick && lk) {
+                var lt = (lk.getAttribute('title') || lk.innerText || '').trim();
+                if (!bad(lt)) nick = lt;
               }
             }
             if (!nick) {
@@ -295,7 +337,7 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                 }
               }
             } catch(e) {}
-            return JSON.stringify({ nick: nick, avatar: avatar });
+            return JSON.stringify({ nick: nick, avatar: avatar, domState: domState });
           } catch(e) { return '{}'; }
         })();
         """
@@ -303,11 +345,13 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             guard let self = self else { return }
             var nick = ""
             var avatar = ""
+            var domState = "unknown"
             if let s = val as? String,
                let data = s.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 nick = Self.cleanNick(obj["nick"] as? String ?? "")
                 avatar = (obj["avatar"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                domState = (obj["domState"] as? String) ?? "unknown"
             }
             if nick.isEmpty, let wxn = cookieMap["wxnick"], !wxn.isEmpty {
                 nick = Self.cleanNick(wxn.removingPercentEncoding ?? wxn)
@@ -315,13 +359,13 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             if !nick.isEmpty || !avatar.isEmpty {
                 self.applyProfile(nick: nick, avatar: avatar)
             }
-            if nick.isEmpty || avatar.isEmpty {
-                self.fetchProfileFromApi(cookieMap: cookieMap, cookieHeader: cookieHeader)
+            if domState == "no" || nick.isEmpty || avatar.isEmpty {
+                self.fetchProfileFromApi(cookieMap: cookieMap, cookieHeader: cookieHeader, currentKey: currentKey, domLoggedOut: domState == "no")
             }
         }
     }
 
-    private func fetchProfileFromApi(cookieMap: [String: String], cookieHeader: String) {
+    private func fetchProfileFromApi(cookieMap: [String: String], cookieHeader: String, currentKey: String, domLoggedOut: Bool) {
         let key = (cookieMap["qm_keyst"]?.isEmpty == false) ? cookieMap["qm_keyst"]! : (cookieMap["qqmusic_key"] ?? "")
         guard !key.isEmpty else { return }
         let gtk = Self.calcGtk(key)
@@ -335,8 +379,22 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
         URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
             guard let self = self, let data = data,
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let d = root["data"] as? [String: Any] else { return }
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let code = (root["code"] as? Int) ?? -1
+            if code != 0 {
+                DispatchQueue.main.async {
+                    if Date().timeIntervalSince(self.lastRefreshAttempt) > 600 {
+                        self.tryAutoRefreshLogin()
+                    } else if domLoggedOut {
+                        self.serverInvalidKey = currentKey
+                        self.loggedIn = false
+                        self.statusText = "登录已失效"
+                        self.onStateChanged?()
+                    }
+                }
+                return
+            }
+            guard let d = root["data"] as? [String: Any] else { return }
             var foundNick = ""
             var foundAvatar = ""
             if let cr = d["creator"] as? [String: Any] {
@@ -346,12 +404,76 @@ final class AccountSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             if foundNick.isEmpty { foundNick = Self.cleanNick(d["nick"] as? String ?? "") }
             if foundNick.isEmpty { foundNick = Self.cleanNick(d["nickname"] as? String ?? "") }
             if foundAvatar.isEmpty { foundAvatar = (d["headpic"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
-            if !foundNick.isEmpty || !foundAvatar.isEmpty {
-                DispatchQueue.main.async {
+            DispatchQueue.main.async {
+                if !foundNick.isEmpty || !foundAvatar.isEmpty {
+                    self.serverInvalidKey = ""
                     self.applyProfile(nick: foundNick, avatar: foundAvatar)
+                } else if domLoggedOut {
+                    self.serverInvalidKey = currentKey
+                    self.loggedIn = false
+                    self.statusText = "登录已失效"
+                    self.onStateChanged?()
                 }
             }
         }.resume()
+    }
+
+    func tryAutoRefreshLogin() {
+        guard !refreshingLogin, let wv = webView else { return }
+        refreshingLogin = true
+        lastRefreshAttempt = Date()
+        ensureAutomationInjected { [weak self] ready in
+            guard let self = self else { return }
+            guard ready else {
+                self.refreshingLogin = false
+                return
+            }
+            let kickJs = "(function(){ if(window.__qys && window.__qys.refreshKick){ window.__qys.refreshKick(); return true; } return false; })();"
+            wv.evaluateJavaScript(kickJs) { [weak self] val, _ in
+                guard let self = self else { return }
+                guard (val as? Bool) == true else {
+                    self.refreshingLogin = false
+                    return
+                }
+                self.pollRefreshResult(remaining: 25)
+            }
+        }
+    }
+
+    private func pollRefreshResult(remaining: Int) {
+        guard remaining > 0, let wv = webView else {
+            refreshingLogin = false
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self = self else { return }
+            wv.evaluateJavaScript("typeof window.__qysRefresh === 'string' ? window.__qysRefresh : ''") { [weak self] val, _ in
+                guard let self = self else { return }
+                let raw = (val as? String) ?? ""
+                if raw.isEmpty {
+                    self.pollRefreshResult(remaining: remaining - 1)
+                    return
+                }
+                self.refreshingLogin = false
+                if let data = raw.data(using: .utf8),
+                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   (obj["ok"] as? Bool) == true {
+                    let expIn = (obj["expiresIn"] as? NSNumber)?.int64Value ?? 259200
+                    self.loginExpire = Int64(Date().timeIntervalSince1970) + max(86400, expIn)
+                    self.serverInvalidKey = ""
+                    self.onLog?("dim", "\(self.name) 登录已自动续期")
+                    self.checkCookiesAndProfile()
+                } else {
+                    let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+                    let detail = (obj?["detail"] as? String) ?? "登录已失效，请重新扫码登录"
+                    self.onLog?("warn", "\(self.name) 自动续期未通过：\(detail)")
+                    self.serverInvalidKey = self.lastCheckedKey
+                    self.loggedIn = false
+                    self.statusText = "登录已失效"
+                    self.onStateChanged?()
+                }
+            }
+        }
     }
 
     private func applyProfile(nick: String, avatar: String) {
